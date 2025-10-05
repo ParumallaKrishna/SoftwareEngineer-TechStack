@@ -1,0 +1,460 @@
+# Let’s walk through a real-world end-to-end workflow
+
+**How `kubectl` and `helm` work together to deploy your Spring Boot backend to AKS — step-by-step**
+
+> This guide walks you from code → container → Kubernetes (AKS) using Helm for templating and release management, and `kubectl` for inspection and debugging. Copy this file into your GitHub portfolio as a step-by-step reference.
+
+---
+
+## TL;DR
+
+1. Build your Spring Boot JAR (`mvn package`).
+2. Create a multistage `Dockerfile` and build an image.
+3. Push the image to a registry (Azure Container Registry preferred for AKS; Docker Hub is also fine).
+4. Create an AKS cluster and make sure it can pull images from your registry.
+5. Create a Helm chart (templated Kubernetes manifests) for your backend.
+6. `helm upgrade --install` to deploy; use `kubectl` to inspect, debug and operate.
+7. Use GitHub Actions (or another CI) to automate build → push → helm deploy.
+
+---
+
+## Prerequisites
+
+* Azure subscription with permissions to create resources
+* Azure CLI (`az`) installed and logged in
+* Helm v3 installed (`helm`) — Helm v3 doesn’t require Tiller
+* kubectl installed (`kubectl`)
+* Docker installed locally (or use `az acr build` to build in cloud)
+* (Optional) Docker Hub account or Azure Container Registry (ACR)
+* A Spring Boot project that builds with Maven or Gradle
+
+---
+
+## Quick conceptual note: `kubectl` vs `helm`
+
+* `kubectl` applies raw Kubernetes YAML/JSON to the cluster and is the go-to tool for inspection, debugging and one-off changes.
+* `helm` is a package manager for Kubernetes. It templatizes resource definitions, manages releases, and performs upgrades/rollbacks. Under the hood `helm` uses Kubernetes APIs (like `kubectl`) to create/update resources.
+
+**Workflow pattern:** Use `helm` to *deploy and manage* applications; use `kubectl` to *inspect, debug and operate* resources.
+
+---
+
+## 1) Build your Spring Boot app
+
+From your project root:
+
+```bash
+mvn clean package -DskipTests
+# or for Gradle
+# ./gradlew bootJar
+```
+
+Expect a fat jar in `target/*.jar` (Maven) or `build/libs/*.jar` (Gradle).
+
+---
+
+## 2) Dockerize the app (multi-stage Dockerfile)
+
+`Dockerfile` (recommended multi-stage):
+
+```dockerfile
+# Build stage
+FROM maven:3.9-eclipse-temurin-21 AS builder
+WORKDIR /app
+COPY pom.xml .
+COPY src ./src
+RUN mvn -B -DskipTests package
+
+# Runtime stage
+FROM eclipse-temurin:21-jdk
+WORKDIR /app
+COPY --from=builder /app/target/*.jar app.jar
+EXPOSE 8080
+ENTRYPOINT ["java", "-jar", "app.jar"]
+```
+
+---
+
+## 3) Build and push the container image
+
+### Option A — Docker Hub
+
+```bash
+# build
+docker build -t <dockerhub-user>/uber-backend:1.0.0 .
+# login
+docker login
+# push
+docker push <dockerhub-user>/uber-backend:1.0.0
+```
+
+### Option B — Azure Container Registry (recommended for AKS)
+
+```bash
+# create resource group and ACR (one-time)
+az group create --name myResourceGroup --location eastus
+az acr create --resource-group myResourceGroup --name myACR --sku Standard
+
+# login to ACR (optional; az acr build can build remotely without local docker)
+az acr login --name myACR
+
+# tag and push
+docker tag uber-backend:1.0.0 myACR.azurecr.io/uber-backend:1.0.0
+docker push myACR.azurecr.io/uber-backend:1.0.0
+
+# OR build in cloud (no local Docker required)
+az acr build --registry myACR --image uber-backend:1.0.0 .
+```
+
+> **Tip:** Use immutable tags (e.g. commit SHA, or semantic versions) instead of `latest` for production deployments.
+
+---
+
+## 4) Create AKS and attach ACR
+
+```bash
+# create AKS and attach ACR so AKS can pull images automatically
+az aks create --resource-group myResourceGroup --name myAKSCluster --node-count 2 --enable-managed-identity --attach-acr myACR --generate-ssh-keys
+
+# configure kubectl
+az aks get-credentials --resource-group myResourceGroup --name myAKSCluster
+```
+
+If you used Docker Hub, make sure image pull secrets are configured in the namespace where you deploy.
+
+---
+
+## 5) Create a Helm chart for the backend
+
+Helm chart folder structure (minimal):
+
+```
+chart/uber-backend/
+  Chart.yaml
+  values.yaml
+  templates/
+    deployment.yaml
+    service.yaml
+    ingress.yaml
+    _helpers.tpl
+    NOTES.txt
+```
+
+### `Chart.yaml`
+
+```yaml
+apiVersion: v2
+name: uber-backend
+description: Spring Boot backend for sample deployment
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+```
+
+### `values.yaml` (example)
+
+```yaml
+replicaCount: 2
+
+image:
+  repository: myACR.azurecr.io/uber-backend
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8080
+
+ingress:
+  enabled: false
+  hosts:
+    - host: uber.example.com
+      paths:
+        - /
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+readinessProbe:
+  httpGet:
+    path: /actuator/health
+    port: 8080
+  initialDelaySeconds: 20
+  periodSeconds: 10
+
+livenessProbe:
+  httpGet:
+    path: /actuator/health
+    port: 8080
+  initialDelaySeconds: 30
+  periodSeconds: 30
+
+# If using a private registry and not using --attach-acr
+imagePullSecrets: []
+
+# Optional env values
+env:
+  SPRING_PROFILES_ACTIVE: prod
+```
+
+### `templates/_helpers.tpl` (helper to create a fullname)
+
+```gotemplate
+{{- define "uber-backend.fullname" -}}
+{{- printf "%s-%s" .Release.Name .Chart.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+```
+
+### `templates/deployment.yaml` (templated)
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "uber-backend.fullname" . }}
+  labels:
+    app: {{ include "uber-backend.fullname" . }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ include "uber-backend.fullname" . }}
+  template:
+    metadata:
+      labels:
+        app: {{ include "uber-backend.fullname" . }}
+    spec:
+      {{- if .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml .Values.imagePullSecrets | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - containerPort: {{ .Values.service.port }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.readinessProbe.httpGet.path }}
+              port: {{ .Values.readinessProbe.httpGet.port }}
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.livenessProbe.httpGet.path }}
+              port: {{ .Values.livenessProbe.httpGet.port }}
+            initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          env:
+            {{- range $key, $val := .Values.env }}
+            - name: {{ $key }}
+              value: "{{ $val }}"
+            {{- end }}
+```
+
+### `templates/service.yaml`
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "uber-backend.fullname" . }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: {{ .Values.service.port }}
+      protocol: TCP
+      name: http
+  selector:
+    app: {{ include "uber-backend.fullname" . }}
+```
+
+### `templates/ingress.yaml` (optional — for when you enable ingress)
+
+```yaml
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "uber-backend.fullname" . }}
+  annotations:
+    kubernetes.io/ingress.class: "nginx"
+spec:
+  rules:
+    {{- range .Values.ingress.hosts }}
+    - host: {{ .host }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ . }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "uber-backend.fullname" $. }}
+                port:
+                  number: {{ $.Values.service.port }}
+          {{- end }}
+    {{- end }}
+{{- end }}
+```
+
+---
+
+## 6) Install using Helm (`helm` + `kubectl` for validation)
+
+1. From chart root:
+
+```bash
+# install or upgrade (creates namespace if needed)
+helm upgrade --install uber-backend ./chart/uber-backend \
+  --namespace production --create-namespace \
+  -f chart/uber-backend/values.yaml
+
+# override image tag on the fly
+helm upgrade --install uber-backend ./chart/uber-backend -n production --set image.tag=1.0.1
+```
+
+2. Inspect with `kubectl`:
+
+```bash
+kubectl get all -n production
+kubectl get deploy -n production
+kubectl get pods -n production -o wide
+kubectl logs -l app=uber-backend -n production --tail=200
+kubectl describe pod <pod-name> -n production
+# port-forward to test locally
+kubectl port-forward svc/uber-backend 8080:8080 -n production
+# then open http://localhost:8080
+```
+
+**Note:** Helm created resources appear as normal Kubernetes objects. Use `kubectl` commands to inspect and debug them.
+
+---
+
+## 7) Upgrades, rollbacks and rollouts
+
+* Deploy a new version (change `image.tag`):
+
+```bash
+helm upgrade uber-backend ./chart/uber-backend -n production --set image.tag=1.0.2
+```
+
+* Watch rollout:
+
+```bash
+kubectl rollout status deployment/uber-backend -n production
+```
+
+* See Helm release history and rollback:
+
+```bash
+helm history uber-backend -n production
+helm rollback uber-backend <revision> -n production
+```
+
+* If a rollout fails, `kubectl describe` and `kubectl logs` are your friends.
+
+---
+
+## 8) Automate with GitHub Actions (example)
+
+Create `.github/workflows/deploy-to-aks.yml` in the repo with a workflow that: builds the jar, builds & pushes the docker image, logs into Azure, updates the Helm release.
+
+> You must store secrets in GitHub: `AZURE_CREDENTIALS` (service principal JSON), and optionally `ACR_LOGIN_SERVER`, `IMAGE_NAME`, etc.
+
+```yaml
+name: CI/CD - build & deploy to AKS
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Build JAR
+        run: mvn -B package -DskipTests
+
+      - name: Build and push image
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          push: true
+          tags: ${{ secrets.ACR_LOGIN_SERVER }}/uber-backend:${{ github.sha }}
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Set AKS context
+        uses: azure/aks-set-context@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          cluster-name: myAKSCluster
+          resource-group: myResourceGroup
+
+      - name: Helm upgrade
+        run: |
+          helm upgrade --install uber-backend ./chart/uber-backend \
+            --namespace production --create-namespace \
+            --set image.repository=${{ secrets.ACR_LOGIN_SERVER }}/uber-backend \
+            --set image.tag=${{ github.sha }}
+```
+
+---
+
+## 9) Best practices & production notes
+
+* **Use immutable image tags** (not `latest`) so rollbacks are deterministic.
+* **Readiness & liveness probes** prevent routing traffic to unhealthy pods.
+* **Resource requests/limits** avoid noisy-neighbor issues.
+* **Separate dev/stage/prod namespaces** and tune replicas and resources per environment.
+* **Use image vulnerability scanning** (ACR Tasks, Trivy, etc.).
+* **Store secrets in Kubernetes secrets** or use external secret managers (Azure Key Vault + CSI driver) for high security.
+* **Enable autoscaling** (HPA) if you expect variable traffic.
+* **Use network policies** and RBAC to limit blast radius.
+* **Monitor + logging**: integrate with Azure Monitor / Prometheus / Grafana / ELK.
+
+---
+
+## 10) Troubleshooting cheat-sheet
+
+* `kubectl get events -n production` → find scheduling/imagepull errors.
+* `kubectl describe pod <pod>` → see crashloop or mount errors.
+* `kubectl logs <pod> [-c <container>]` → application logs.
+* Image pull problems: check `kubectl describe pod` for `ImagePullBackOff` — create image pull secret or attach ACR.
+* `helm status uber-backend -n production` and `helm history uber-backend -n production` for Helm-level info.
+
+---
+
+## 11) Complete flow recap (one-liner)
+
+`code -> mvn package -> docker build -> docker push registry -> helm upgrade --install -> kubectl get/watch/logs -> iterate`.
+
+---
+
+If you want, I can also:
+
+* Produce a ready-to-commit Helm chart (templates + values) tailored to your repo, OR
+* Generate a GitHub Actions workflow file with exact secret names and steps for your ACR/Docker Hub setup, OR
+* Translate the file into **Telugu** for your portfolio (I remember you like Telugu!).
+
+Copy this into your GitHub portfolio README or a dedicated `.md` file. Want me to commit it into your repo (I can generate the exact file contents you can paste)?
